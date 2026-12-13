@@ -1,10 +1,11 @@
-"""Set up a CUDA environment and warm-start IndoBERT-RCNN on Windows."""
+"""Set up CUDA and train the thesis-configured IndoBERT-RCNN checkpoint on Windows."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,8 +17,7 @@ from typing import Optional
 ROOT = Path(__file__).resolve().parent.parent
 VENV = ROOT / ".venv-gpu"
 CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu128"
-DEFAULT_CHECKPOINT = ROOT / "checkpoints" / "indobert_rcnn_stunting_e3.pt"
-OUTPUT_CHECKPOINT = ROOT / "checkpoints" / "indobert_rcnn_stunting_e50_warmstart.pt"
+OUTPUT_CHECKPOINT = ROOT / "checkpoints" / "indobert_rcnn_stunting.pt"
 
 
 def run(command: list[str], cwd: Path = ROOT, capture_output: bool = False) -> subprocess.CompletedProcess:
@@ -51,6 +51,19 @@ def get_torch_requirement() -> tuple[list[str], str]:
     return other_requirements, torch_requirement
 
 
+def require_nvidia_gpu() -> None:
+    executable = shutil.which("nvidia-smi")
+    if not executable:
+        raise RuntimeError("nvidia-smi was not found. CUDA training requires an NVIDIA GPU and driver.")
+    result = subprocess.run(
+        [executable, "--query-gpu=name", "--format=csv,noheader"],
+        text=True,
+        capture_output=True
+    )
+    if result.returncode or not result.stdout.strip():
+        raise RuntimeError("No accessible NVIDIA GPU was reported by nvidia-smi.")
+
+
 def cuda_info(python: Path) -> Optional[dict]:
     probe = (
         "import json, torch; "
@@ -77,6 +90,7 @@ def cuda_info(python: Path) -> Optional[dict]:
 def install_environment(cuda_index_url: str) -> tuple[Path, dict]:
     if sys.version_info < (3, 11):
         raise RuntimeError("Python 3.11 or newer is required for the pinned PyTorch version.")
+    require_nvidia_gpu()
     if not VENV.exists() or not venv_python().exists():
         print(f"Creating virtual environment: {VENV}", flush=True)
         venv.EnvBuilder(with_pip=True).create(str(VENV))
@@ -142,11 +156,11 @@ def ensure_dataset(python: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Install pinned CUDA dependencies and warm-start IndoBERT-RCNN."
+        description="Install pinned CUDA dependencies and train IndoBERT-RCNN."
     )
-    parser.add_argument("--epochs", type=int, default=47, help="Additional epochs (default: 47).")
-    parser.add_argument("--batch-size", type=int, default=4, help="Training batch size (default: 4).")
-    parser.add_argument("--resume-from", type=Path, default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--epochs", type=int, default=8, help="Training epochs (thesis setting: 8).")
+    parser.add_argument("--batch-size", type=int, default=8, help="Training batch size (thesis setting: 8).")
+    parser.add_argument("--resume-from", type=Path, help="Optional checkpoint to warm-start from.")
     parser.add_argument("--checkpoint", type=Path, default=OUTPUT_CHECKPOINT)
     parser.add_argument("--cuda-index-url", default=CUDA_INDEX_URL)
     args = parser.parse_args()
@@ -156,9 +170,11 @@ def main() -> None:
     if args.epochs < 1 or args.batch_size < 1:
         raise ValueError("--epochs and --batch-size must be positive integers.")
 
-    resume_from = args.resume_from if args.resume_from.is_absolute() else ROOT / args.resume_from
+    resume_from = None
+    if args.resume_from:
+        resume_from = args.resume_from if args.resume_from.is_absolute() else ROOT / args.resume_from
     checkpoint = args.checkpoint if args.checkpoint.is_absolute() else ROOT / args.checkpoint
-    if not resume_from.is_file():
+    if resume_from and not resume_from.is_file():
         raise FileNotFoundError(
             f"Warm-start checkpoint not found: {resume_from}\n"
             "Copy the private e3 checkpoint to this PC; it is intentionally excluded from Git."
@@ -172,8 +188,11 @@ def main() -> None:
         flush=True
     )
     print(
-        f"Warm-starting from the e3 weights for {args.epochs} additional epochs. "
-        "Optimizer state is not restored.",
+        (
+            f"Warm-starting from {resume_from} for {args.epochs} epochs; optimizer state is not restored."
+            if args.resume_from
+            else f"Training from pretrained IndoBERT base weights for {args.epochs} epochs."
+        ),
         flush=True
     )
 
@@ -184,13 +203,13 @@ def main() -> None:
         str(ROOT / "research" / "exp_indobert.py"),
         str(args.epochs),
         "rcnn",
-        "--resume-from",
-        str(resume_from),
         "--checkpoint",
         str(checkpoint),
         "--batch-size",
         str(args.batch_size)
     ]
+    if args.resume_from:
+        command.extend(["--resume-from", str(resume_from)])
     print("+", subprocess.list2cmdline(command), flush=True)
     subprocess.run(command, cwd=str(ROOT), env=env, check=True)
 

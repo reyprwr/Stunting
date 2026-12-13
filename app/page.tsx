@@ -28,6 +28,7 @@ import {
   PERMENKES_LABELS,
   RULE_LABEL_FIELD,
   RULE_LABEL_TITLE,
+  attachIndoBertPredictions,
   columnRole,
   roleValue,
   hasExcelSignature,
@@ -36,9 +37,14 @@ import {
   createBenchmarkWorkbook,
   exportResultToExcel
 } from '@/lib/stunting-pipeline';
+import { predictOnZeroGpu } from '@/lib/zerogpu-client';
+import { predictOnVercel } from '@/lib/vercel-inference-client';
 
 // Bila diisi (mis. https://<space>.hf.space), analisis dijalankan oleh backend Flask (CURE + IndoBERT-RCNN).
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || '').replace(/\/+$/, '');
+const ZERO_GPU_SPACE = process.env.NEXT_PUBLIC_ZEROGPU_SPACE || '';
+const VERCEL_INFERENCE_ENABLED = process.env.NEXT_PUBLIC_VERCEL_INFERENCE === 'true';
+const REMOTE_INFERENCE_AVAILABLE = VERCEL_INFERENCE_ENABLED || Boolean(ZERO_GPU_SPACE);
 const MAX_UPLOAD_MB = 64;
 const MAX_K = 20;
 const MAX_C = 20;
@@ -97,6 +103,7 @@ export default function CureIndoBertStuntingPage() {
   const [pipelineResult, setPipelineResult] = useState<PipelineResult | null>(null);
   const [error, setError] = useState<{ message: string; details: string[] } | null>(null);
   const [serverStatus, setServerStatus] = useState<{ ok: boolean; hasCheckpoint: boolean } | null>(null);
+  const [inferenceConsent, setInferenceConsent] = useState<boolean>(false);
   const [activeSheetIndex, setActiveSheetIndex] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [filterCluster, setFilterCluster] = useState<string>('ALL');
@@ -194,7 +201,46 @@ export default function CureIndoBertStuntingPage() {
     setProcessingProgress(5);
     setProcessingMessage(`Membaca berkas ${file.name}...`);
     try {
-      const result = API_URL ? await analyzeOnServer(file, params) : await analyzeInBrowser(file, params);
+      let result = API_URL ? await analyzeOnServer(file, params) : await analyzeInBrowser(file, params);
+      if (!API_URL && REMOTE_INFERENCE_AVAILABLE && inferenceConsent) {
+        const rowNotes = result.sheets.flatMap(sheet => {
+          const noteColumns = sheet.columns.filter(column => columnRole(column) === 'notes');
+          return sheet.records.map(record => noteColumns
+            .map(column => String(record[column] ?? '').trim())
+            .filter(Boolean)
+            .join(' | '));
+        });
+        const nonEmptyNotes = rowNotes.filter(note => note.length > 0);
+        if (nonEmptyNotes.length) {
+          const controller = new AbortController();
+          cancelRef.current = () => controller.abort();
+          setProcessingProgress(90);
+          const provider = VERCEL_INFERENCE_ENABLED ? 'Vercel' : 'Hugging Face ZeroGPU';
+          setProcessingMessage(`Mengirim ${nonEmptyNotes.length} catatan ke ${provider} untuk prediksi IndoBERT...`);
+          const onProgress = (completed: number, total: number) => {
+            setProcessingProgress(90 + Math.round((completed / total) * 9));
+            setProcessingMessage(`Prediksi IndoBERT: batch ${completed}/${total}...`);
+          };
+          const modelPredictions = VERCEL_INFERENCE_ENABLED
+            ? await predictOnVercel(nonEmptyNotes, controller.signal, onProgress)
+            : await predictOnZeroGpu(ZERO_GPU_SPACE, nonEmptyNotes, controller.signal, onProgress);
+          let predictionIndex = 0;
+          const alignedPredictions = rowNotes.map(note => {
+            if (!note) return { label_description: 'Catatan Klinis Kosong / Tidak Tersedia', confidence: 0 };
+            const prediction = modelPredictions[predictionIndex++];
+            if (!prediction) throw new AnalysisError('Space IndoBERT tidak mengembalikan prediksi untuk semua catatan.');
+            return prediction;
+          });
+          result = attachIndoBertPredictions(
+            result,
+            alignedPredictions,
+            VERCEL_INFERENCE_ENABLED ? 'vercel' : 'zerogpu'
+          );
+        } else {
+          setProcessingProgress(99);
+          setProcessingMessage('Tidak ada catatan klinis untuk dikirim; hasil CURE tetap dipakai.');
+        }
+      }
       setPipelineResult(result);
       setLoadedFile(file);
       setNClusters(params.k);
@@ -225,6 +271,7 @@ export default function CureIndoBertStuntingPage() {
       return;
     }
     setError(null);
+    setInferenceConsent(false);
     setSelectedFile(file);
   };
 
@@ -277,7 +324,7 @@ export default function CureIndoBertStuntingPage() {
   const showConfidence = Boolean(pipelineResult?.indobertActive);
   const totalExcluded = pipelineResult?.sheets.reduce((a, s) => a + s.excluded.length, 0) ?? 0;
   const trailingColumns = useMemo(
-    () => currentSheet?.columns.filter(c => !DEDICATED_COLUMNS.has(c) && c !== labelField) ?? [],
+    () => [...new Set(currentSheet?.columns.filter(c => !DEDICATED_COLUMNS.has(c) && c !== labelField) ?? [])],
     [currentSheet, labelField]
   );
   const interpretation = useMemo(
@@ -289,8 +336,17 @@ export default function CureIndoBertStuntingPage() {
     const client = { text: 'Mode tanpa model: CURE + aturan Permenkes', ok: false };
     const serverNoModel = { text: 'Server tanpa checkpoint: CURE + aturan Permenkes', ok: false };
     const model = { text: 'Model IndoBERT-RCNN (server)', ok: true };
-    if (pipelineResult) return pipelineResult.mode === 'client' ? client : pipelineResult.indobertActive ? model : serverNoModel;
-    if (!API_URL) return client;
+    if (pipelineResult) {
+      if (pipelineResult.mode === 'client') return client;
+      if (pipelineResult.mode === 'vercel') return { text: 'IndoBERT-RCNN (Vercel)', ok: true };
+      if (pipelineResult.mode === 'zerogpu') return { text: 'IndoBERT-RCNN (Hugging Face ZeroGPU)', ok: true };
+      return pipelineResult.indobertActive ? model : serverNoModel;
+    }
+    if (!API_URL) return REMOTE_INFERENCE_AVAILABLE
+      ? { text: VERCEL_INFERENCE_ENABLED
+        ? 'CURE di browser; IndoBERT Vercel opsional'
+        : 'CURE di browser; IndoBERT ZeroGPU opsional', ok: false }
+      : client;
     if (!serverStatus) return { text: 'Memeriksa server analisis...', ok: false };
     if (!serverStatus.ok) return { text: 'Server analisis tidak terjangkau', ok: false };
     return serverStatus.hasCheckpoint ? model : serverNoModel;
@@ -391,7 +447,9 @@ export default function CureIndoBertStuntingPage() {
           </p>
           {!API_URL && (
             <p className="text-[11px] text-[#7a6340] leading-relaxed">
-              Mode tanpa model: klaster dihitung dengan algoritma CURE di browser; label per anak adalah {RULE_LABEL_TITLE}, bukan prediksi IndoBERT.
+              {REMOTE_INFERENCE_AVAILABLE
+                ? `CURE berjalan di browser. Prediksi IndoBERT hanya aktif setelah Anda menyetujui pengiriman catatan klinis ke ${VERCEL_INFERENCE_ENABLED ? 'Vercel' : 'Hugging Face ZeroGPU'}.`
+                : `Mode tanpa model: klaster dihitung dengan algoritma CURE di browser; label per anak adalah ${RULE_LABEL_TITLE}, bukan prediksi IndoBERT.`}
             </p>
           )}
         </section>
@@ -644,13 +702,30 @@ export default function CureIndoBertStuntingPage() {
             </div>
 
             {/* Actions */}
+            {REMOTE_INFERENCE_AVAILABLE && !API_URL && (
+              <label className="flex items-start gap-2.5 rounded-lg border border-[#e8d8bb] bg-[#fcf8f0] p-3 text-[11px] leading-relaxed text-[#604c2a]">
+                <input
+                  type="checkbox"
+                  checked={inferenceConsent}
+                  onChange={event => setInferenceConsent(event.target.checked)}
+                  disabled={isProcessing}
+                  className="mt-0.5 accent-[#58725c]"
+                />
+                <span>
+                  <strong>Opsional: aktifkan prediksi IndoBERT via {VERCEL_INFERENCE_ENABLED ? 'Vercel' : 'Hugging Face ZeroGPU'}.</strong>{' '}
+                  Jika dicentang, hanya teks dari kolom catatan klinis yang dikirim ke layanan tersebut; workbook dan kolom lainnya tetap di browser. Catatan dapat memuat identitas, jadi anonimisasi terlebih dahulu. Vercel menjalankan inferensi di CPU; performa dan biaya/kuota mengikuti paket hosting.
+                </span>
+              </label>
+            )}
             <div className="pt-2 flex flex-col sm:flex-row items-center gap-3">
               <button
                 disabled={!selectedFile || isProcessing}
                 onClick={() => selectedFile && runAnalysis(selectedFile)}
                 className="w-full sm:w-auto flex-1 bg-[#58725c] hover:bg-[#49604d] disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium py-2 px-5 rounded-md text-xs transition-colors shadow-xs truncate"
               >
-                {selectedFile ? `Mulai Analisis Berkas (${selectedFile.name})` : 'Pilih Berkas Excel Dahulu'}
+                {selectedFile
+                  ? `Mulai Analisis Berkas${inferenceConsent && REMOTE_INFERENCE_AVAILABLE && !API_URL ? ' + IndoBERT' : ''} (${selectedFile.name})`
+                  : 'Pilih Berkas Excel Dahulu'}
               </button>
               <button
                 onClick={() => runAnalysis(benchmarkFile())}
@@ -1113,9 +1188,6 @@ export default function CureIndoBertStuntingPage() {
                       <th className="px-4 py-2.5 whitespace-nowrap">{labelTitle}</th>
                       <th className="px-4 py-2.5 whitespace-nowrap">Prioritas</th>
                       <th className="px-4 py-2.5 whitespace-nowrap">Saran Asupan Nutrisi</th>
-                      <th className="px-4 py-2.5 whitespace-nowrap">Tindakan Medis & Sanitasi</th>
-                      <th className="px-4 py-2.5 whitespace-nowrap">Jadwal Pantau</th>
-                      <th className="px-4 py-2.5 whitespace-nowrap">Rincian</th>
                       {trailingColumns.map(col => (
                         <th key={col} className="px-4 py-2.5 whitespace-nowrap font-normal text-[#647766]">{col}</th>
                       ))}
@@ -1124,7 +1196,7 @@ export default function CureIndoBertStuntingPage() {
                   <tbody className="divide-y divide-[#f2f6f2] bg-white">
                     {paginatedRecords.length === 0 ? (
                       <tr>
-                        <td colSpan={7 + trailingColumns.length} className="px-4 py-8 text-center text-xs text-[#7d907f]">
+                        <td colSpan={4 + trailingColumns.length} className="px-4 py-8 text-center text-xs text-[#7d907f]">
                           Tidak ada data balita yang cocok dengan filter pencarian.
                         </td>
                       </tr>
@@ -1150,19 +1222,11 @@ export default function CureIndoBertStuntingPage() {
                           <td className="px-4 py-2.5 whitespace-nowrap text-[#495f4c]">
                             {row.Prioritas_Intervensi}
                           </td>
-                          <td className="px-4 py-2.5 text-[#405443] max-w-xs truncate" title={row.Saran_Asupan_Nutrisi}>
-                            {row.Saran_Asupan_Nutrisi}
-                          </td>
-                          <td className="px-4 py-2.5 text-[#405443] max-w-xs truncate" title={row.Tindakan_Medis_Sanitasi}>
-                            {row.Tindakan_Medis_Sanitasi}
-                          </td>
-                          <td className="px-4 py-2.5 text-[#627764] whitespace-nowrap text-[11px]">
-                            {row.Jadwal_Monitoring}
-                          </td>
-                          <td className="px-4 py-2.5 whitespace-nowrap">
+                          <td className="px-4 py-2.5 text-[#405443] max-w-xs">
+                            <div className="truncate" title={row.Saran_Asupan_Nutrisi}>{row.Saran_Asupan_Nutrisi}</div>
                             <button
                               onClick={() => setDetailRecord(row)}
-                              className="text-[11px] font-medium text-[#38523c] hover:text-[#1e2920] bg-[#eef4ee] hover:bg-[#e2ebe2] border border-[#d2dfd2] px-2.5 py-1 rounded transition-colors whitespace-nowrap"
+                              className="mt-1 inline-block text-[11px] font-medium text-[#38523c] hover:text-[#1e2920] bg-[#eef4ee] hover:bg-[#e2ebe2] border border-[#d2dfd2] px-2.5 py-1 rounded transition-colors whitespace-nowrap"
                             >
                               Lihat Saran
                             </button>

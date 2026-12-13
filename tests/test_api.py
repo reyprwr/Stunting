@@ -3,7 +3,9 @@
 import io
 import os
 import sys
+import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -11,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pandas as pd  # noqa: E402
 import app as webapp  # noqa: E402
+import pipeline as pipeline_module  # noqa: E402
 
 
 def _xlsx(df: pd.DataFrame) -> bytes:
@@ -38,6 +41,16 @@ class TestAnalyzeApiValidation(unittest.TestCase):
     def setUp(self):
         self.client = webapp.app.test_client()
 
+    def test_health_uses_configured_checkpoint_path(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkpoint_path = Path(temp_dir) / "custom-checkpoint.pt"
+            checkpoint_path.write_bytes(b"checkpoint")
+            with mock.patch.dict(os.environ, {"INDOBERT_CHECKPOINT_PATH": str(checkpoint_path)}):
+                response = self.client.get("/api/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["has_trained_checkpoint"])
+        self.assertEqual(response.get_json()["checkpoint_path"], "custom-checkpoint.pt")
+
     def post(self, data: bytes, name: str = "data.xlsx", **form):
         return self.client.post("/api/analyze", data={"file": (io.BytesIO(data), name), **form},
                                 content_type="multipart/form-data")
@@ -64,13 +77,36 @@ class TestAnalyzeApiValidation(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("Tidak ada data balita", r.get_json()["message"])
 
+    def test_prepare_workbook_preserves_existing_excel_row_column(self):
+        df = _children()
+        df.insert(0, "Baris_Excel", range(100, 100 + len(df)))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "source.xlsx"
+            clean_path = Path(temp_dir) / "clean.xlsx"
+            df.to_excel(source_path, index=False)
+            webapp.prepare_workbook(source_path, clean_path, date(2024, 8, 1))
+            cleaned = pd.read_excel(clean_path)
+
+        self.assertEqual(cleaned.columns.tolist().count("Baris_Excel"), 1)
+        self.assertEqual(cleaned["Baris_Excel"].tolist(), df["Baris_Excel"].tolist())
+
     def test_valid_upload_excludes_flagged_rows_and_drops_names(self):
         df = _children()
         df.loc[3, "ZS TB/U"] = -24.6   # WHO flag
         df.loc[5, "Berat"] = 115.9     # berat tidak wajar
-        r = self.post(_xlsx(df), reference_date="2024-08-01", sample_size="50")
+        with mock.patch(
+            "pipeline.build_note",
+            side_effect=lambda ind, template_idx=0: f"template-{template_idx}",
+        ) as note_builder:
+            r = self.post(_xlsx(df), reference_date="2024-08-01", sample_size="50")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True)[:500])
         body = r.get_json()
+        expected_rng = pipeline_module.np.random.default_rng(42)
+        expected_templates = expected_rng.integers(
+            len(pipeline_module.NOTE_TEMPLATES), size=note_builder.call_count
+        ).tolist()
+        actual_templates = [call.kwargs["template_idx"] for call in note_builder.call_args_list]
+        self.assertEqual(actual_templates, expected_templates)
         sheet = body["sheets"][0]
         self.assertEqual([e["row"] for e in sheet["excluded_rows"]], [5, 7])  # baris Excel (header = baris 1)
         self.assertEqual(len(sheet["rows"]), 10)

@@ -83,7 +83,7 @@ Metode `IndoBERTRCNNPipeline.train()`:
 ```bash
 python3 -m unittest discover tests/
 ```
-Semua 23 pengujian mencakup:
+Seluruh 26 pengujian di `tests/test_pipeline.py` mencakup:
 1. Pelabelan semantik klaster via konsensus IndoBERT dan evaluasi kemurnian klaster.
 2. Pembedaan tegas `Cluster_ID` vs `Cluster_Label`.
 3. Validasi input pelatihan dan keselarasan teks-label.
@@ -97,15 +97,25 @@ Semua 23 pengujian mencakup:
 11. Penolakan evaluasi diri (*self-evaluation*) dan placeholder error pada klasifikasi.
 
 ### B. Menjalankan Server Aplikasi
-```bash
-# Antarmuka Web Interaktif Next.js (Port 3000):
-npm run dev
+```powershell
+# Terminal 1 — backend lokal (Flask, port 5000)
+# Jika checkpoint berada di lokasi berbeda dari checkpoints\indobert_rcnn_stunting.pt:
+# $env:INDOBERT_CHECKPOINT_PATH = "D:\path\to\indobert_rcnn_stunting.pt"
+python app.py
 
-# Backend REST API Flask (Port 5000):
-python3 app.py
+# Terminal 2 — gunakan backend Flask lokal, bukan inferensi browser/Vercel
+$env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:5000"
+$env:NEXT_PUBLIC_VERCEL_INFERENCE = "false"
+npm run dev
 ```
 
-### C. Melatih Model via API
+### C. Melatih Ulang Model Final Skripsi (GPU/CUDA)
+```powershell
+python research/run_gpu_training.py
+```
+Skrip memakai konfigurasi 8 epoch, batch size 8, dan seed 42, melatih dari bobot dasar IndoBERT (tanpa warm-start), lalu menyimpan checkpoint terbaik validasi ke `checkpoints\indobert_rcnn_stunting.pt`. Skrip hanya berjalan jika CUDA tersedia. Data latih tetap lokal; bila `research\out\data_bersih.xlsx` belum tersedia, skrip membangunnya dari workbook privat di folder proyek. Jangan unggah workbook atau hasil olah datanya ke repositori.
+
+### D. Melatih Model via API
 ```bash
 curl -X POST http://localhost:5000/api/train \
   -H "Content-Type: application/json" \
@@ -127,8 +137,8 @@ curl -X POST http://localhost:5000/api/train \
       "STUNTING", "NORMAL", "STUNTING", "NORMAL",
       "STUNTING", "NORMAL"
     ],
-    "epochs": 3,
-    "batch_size": 4,
+    "epochs": 8,
+    "batch_size": 8,
     "lr": 0.00002
   }'
 ```

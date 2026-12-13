@@ -390,6 +390,7 @@ class StuntingResearchPipeline:
 
         processed_sheets_summary = []
         total_rows_all = 0
+        note_rng = np.random.default_rng(self.random_state)
 
         with excel_file, pd.ExcelWriter(str(output_p), engine="openpyxl") as writer:
             for s_name in sheet_names:
@@ -412,9 +413,10 @@ class StuntingResearchPipeline:
                 # Extract indicators
                 indicators_list = [self._extract_indicators(row) for _, row in data_rows.iterrows()]
                 # Data e-PPGBM tidak memiliki catatan teks: susun narasi antropometri
-                for i, ind in enumerate(indicators_list):
+                for ind in indicators_list:
                     if not ind["notes"]:
-                        ind["notes"] = build_note(ind, template_idx=i)
+                        template_idx = int(note_rng.integers(len(NOTE_TEMPLATES)))
+                        ind["notes"] = build_note(ind, template_idx=template_idx)
 
                 # Build numerical feature matrix for CURE: [HAZ, WAZ, WHZ, normalized_age]
                 # Methodological Rule (Task 4):

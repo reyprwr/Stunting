@@ -5,6 +5,7 @@ import { cureFit, curePredict, seededSample, silhouetteScore } from './cure';
  * Dua mode analisis dengan keluaran yang sama bentuknya:
  * - server: Flask /api/analyze (CURE cure.py + IndoBERT-RCNN bila checkpoint tersedia)
  * - client: port CURE (lib/cure.ts) + kategori Permenkes berbasis ambang z-score (BUKAN IndoBERT)
+ * - zerogpu: CURE browser + prediksi teks IndoBERT melalui Hugging Face ZeroGPU
  * Validasi baris/kolom di sini meniru app.py agar kedua mode menolak data yang sama.
  */
 
@@ -51,7 +52,7 @@ export interface SheetResult {
 }
 
 export interface PipelineResult {
-  mode: 'server' | 'client';
+  mode: 'server' | 'client' | 'zerogpu' | 'vercel';
   indobertActive: boolean;
   originalFilename: string;
   totalRows: number;
@@ -563,6 +564,64 @@ export function fromServerResponse(body: ServerResponse, filename: string, param
   };
 }
 
+export interface IndoBertRecordPrediction {
+  label_description: string;
+  confidence: number;
+}
+
+export function attachIndoBertPredictions(
+  result: PipelineResult,
+  predictions: IndoBertRecordPrediction[],
+  mode: 'zerogpu' | 'vercel' = 'zerogpu'
+): PipelineResult {
+  const expectedCount = result.sheets.reduce((count, sheet) => count + sheet.records.length, 0);
+  if (predictions.length !== expectedCount) {
+    throw new AnalysisError(`Jumlah prediksi IndoBERT (${predictions.length}) tidak cocok dengan jumlah baris (${expectedCount}).`);
+  }
+
+  let predictionIndex = 0;
+  const sheets = result.sheets.map(sheet => {
+    const noteColumns = sheet.columns.filter(column => columnRole(column) === 'notes');
+    const records = sheet.records.map(record => {
+      const prediction = predictions[predictionIndex++];
+      if (!prediction || !prediction.label_description.trim() || !Number.isFinite(prediction.confidence)
+        || prediction.confidence < 0 || prediction.confidence > 1) {
+        throw new AnalysisError('Respons IndoBERT berisi label atau confidence yang tidak valid.');
+      }
+      const note = noteColumns
+        .map(column => String(record[column] ?? '').trim())
+        .filter(Boolean)
+        .join(' | ');
+      return {
+        ...record,
+        Catatan_Input_IndoBERT: note,
+        [MODEL_LABEL_FIELD]: prediction.label_description,
+        IndoBERT_Record_Confidence: prediction.confidence,
+      };
+    });
+    const columns = [...sheet.columns];
+    for (const column of ['Catatan_Input_IndoBERT', MODEL_LABEL_FIELD, 'IndoBERT_Record_Confidence']) {
+      if (!columns.includes(column)) columns.push(column);
+    }
+    return summarizeSheet({
+      ...sheet,
+      columns,
+      records,
+    }, MODEL_LABEL_FIELD, null);
+  });
+
+  return {
+    ...result,
+    mode,
+    indobertActive: true,
+    sheets,
+    labelField: MODEL_LABEL_FIELD,
+    labelTitle: mode === 'vercel'
+      ? 'Prediksi IndoBERT-RCNN (Vercel)'
+      : 'Prediksi IndoBERT-RCNN (Hugging Face ZeroGPU)',
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Interpretasi dihitung dari angka hasil (bukan teks statis)
 // ---------------------------------------------------------------------------
@@ -610,11 +669,16 @@ export function interpretSheet(sheet: SheetResult, result: PipelineResult): stri
 export function exportResultToExcel(result: PipelineResult): ArrayBuffer {
   const wb = XLSX.utils.book_new();
   const p = result.cureParams;
+  const hiddenRecommendationColumns = new Set(['Tindakan_Medis_Sanitasi', 'Jadwal_Monitoring']);
   const summary: [string, string | number][] = [
     ['Sistem Analisis', 'CURE-IndoBERT for Stunting Analytics'],
     ['Mode', result.mode === 'server'
       ? (result.indobertActive ? 'Server: CURE + model IndoBERT-RCNN' : 'Server: CURE (checkpoint IndoBERT belum tersedia)')
-      : 'Browser tanpa model: CURE + kategori Permenkes (aturan ambang)'],
+      : result.mode === 'vercel'
+        ? 'Browser: CURE + IndoBERT-RCNN pada Vercel'
+        : result.mode === 'zerogpu'
+          ? 'Browser: CURE + IndoBERT-RCNN pada Hugging Face ZeroGPU'
+        : 'Browser tanpa model: CURE + kategori Permenkes (aturan ambang)'],
     ['Label per anak', result.labelTitle],
     ['Waktu Analisis', result.executionTimestamp],
     ['Berkas Sumber', result.originalFilename],
@@ -634,10 +698,11 @@ export function exportResultToExcel(result: PipelineResult): ArrayBuffer {
 
   const used = new Set(['Ringkasan']);
   for (const sheet of result.sheets) {
-    const dateCols = sheet.columns.filter(c => ['dob', 'measured'].includes(columnRole(c) ?? ''));
+    const exportColumns = sheet.columns.filter(c => !hiddenRecommendationColumns.has(c));
+    const dateCols = exportColumns.filter(c => ['dob', 'measured'].includes(columnRole(c) ?? ''));
     const rows = sheet.records.map(r => {
       const o: ChildRecord = {};
-      for (const c of sheet.columns) {
+      for (const c of exportColumns) {
         const v = r[c];
         const m = dateCols.includes(c) && typeof v === 'string' ? v.match(/^(\d{4})-(\d{2})-(\d{2})$/) : null;
         o[c] = m ? new Date(+m[1], +m[2] - 1, +m[3]) : v;
@@ -647,7 +712,7 @@ export function exportResultToExcel(result: PipelineResult): ArrayBuffer {
     let name = sheet.sheetName.slice(0, 31);
     while (used.has(name)) name = `${name.slice(0, 28)}_${used.size}`;
     used.add(name);
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows, { header: sheet.columns, cellDates: true, dateNF: 'yyyy-mm-dd' }), name);
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows, { header: exportColumns, cellDates: true, dateNF: 'yyyy-mm-dd' }), name);
   }
   const excludedRows = result.sheets.flatMap(s => s.excluded.map(e => ({ Lembar: s.sheetName, Baris_Excel: e.row, Alasan: e.reasons.join('; ') })));
   if (excludedRows.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(excludedRows), 'Baris_Dikeluarkan');
